@@ -1,0 +1,48 @@
+version: '3.8'
+
+services:
+  api:
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: theavotree-backend
+    ports:
+      - "3331:3331"
+    environment:
+      - PORT=3331
+      - REDIS_URI=redis://redis:6379
+      - REDIS_TTL=60000
+      - MONGODB_URI=mongodb://root:123456@mongodb:27017/theavotree?authSource=admin
+      - CLIENT_URL=''
+      - SENDGRID_API_KEY=
+      - SENDGRID_FROM_ADDRESS=
+    volumes:
+      - .:/usr/src/app
+      - /usr/src/app/node_modules
+    depends_on:
+      - mongodb
+      - redis
+
+  mongodb:
+    image: mongo:latest
+    container_name: theavotree-mongodb
+    restart: always
+    ports:
+      - "27017:27017"
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=root
+      - MONGO_INITDB_ROOT_PASSWORD=123456
+    volumes:
+      - mongodb-data:/data/db
+
+  redis:
+    image: redis:7-alpine
+    container_name: theavotree-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+
+volumes:
+  mongodb-data:
+  redis-data:

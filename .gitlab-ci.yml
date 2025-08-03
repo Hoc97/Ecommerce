@@ -1,0 +1,125 @@
+stages:
+  - build
+  - deploy
+
+.env develop: &env_develop
+  environment:
+    name: develop
+    url: https://api.dev.theavotree.co.nz
+
+.env staging: &env_staging
+  environment:
+    name: staging
+    url: https://api.staging.theavotree.co.nz
+
+.var develop: &var_develop
+  variables:
+    ECR_ENDPOINT: $DEV_ECR_ENDPOINT
+    ECR_NAME: $DEV_ECR_NAME
+    ECR_REGION: $DEV_ECR_REGION
+    ECS_CLUSTER_NAME: $DEV_ECS_CLUSTER_NAME
+    ECS_SERVICE_NAME: $DEV_ECS_SERVICE_NAME
+    ECS_REGION: $DEV_ECS_REGION
+    FILE_ENV: $DEV_FILE_ENV
+    API_PORT: $DEV_API_PORT
+    ENV: $DEV_ENV
+    S3_BUCKET: $S3_API_DEPLOY_RESOURCE
+
+.var staging: &var_staging
+  variables:
+    ECR_ENDPOINT: $STAGING_ECR_ENDPOINT
+    ECR_NAME: $STAGING_ECR_NAME
+    ECR_REGION: $STAGING_ECR_REGION
+    ECS_CLUSTER_NAME: $STAGING_ECS_CLUSTER_NAME
+    ECS_SERVICE_NAME: $STAGING_ECS_SERVICE_NAME
+    ECS_REGION: $STAGING_ECS_REGION
+    FILE_ENV: $STAGING_FILE_ENV
+    API_PORT: $STAGING_API_PORT
+    ENV: $STAGING_ENV
+    S3_BUCKET: $S3_API_DEPLOY_RESOURCE
+
+.build images: &build_images
+  script:
+    - apk add --no-cache aws-cli
+    - cp "$FILE_ENV" .env
+    - aws s3 cp .env s3://$S3_BUCKET/$ENV/
+    - aws ecr get-login-password --region $ECR_REGION | docker login --username AWS --password-stdin $ECR_ENDPOINT
+    - today=$(date -u +%Y%m%d%H%M%S)
+    - docker build --build-arg PORT=$API_PORT -t $ECR_ENDPOINT/$ECR_NAME:latest -t $ECR_ENDPOINT/$ECR_NAME:$today .
+    - |
+      docker push $ECR_ENDPOINT/$ECR_NAME:latest &
+      docker push $ECR_ENDPOINT/$ECR_NAME:$today &
+      wait
+
+.deploy ecs: &deploy_ecs
+  script:
+    - list_tasks=$(aws ecs list-tasks --cluster $ECS_CLUSTER_NAME --service-name $ECS_SERVICE_NAME --region $ECS_REGION --query 'taskArns' --output text)
+    - |
+      if [ -z "$list_tasks" ]; then
+        echo "No ECS tasks found for service $ECS_SERVICE_NAME"
+      else
+        echo "list_tasks:"
+        echo "$list_tasks"
+      fi
+    - aws ecs update-service --cluster $ECS_CLUSTER_NAME --service $ECS_SERVICE_NAME --region $ECS_REGION --force-new-deployment --output text > /dev/null 2>&1 || NO_CONTAINER=1
+    - sleep 5s
+    - |
+      if [ "$list_tasks" ]; then
+        for task in $list_tasks; do
+          aws ecs stop-task --cluster $ECS_CLUSTER_NAME --task "$task" --output text > /dev/null 2>&1 || NO_CONTAINER=1
+        done
+      fi
+    - list_containers=$(aws ecs list-container-instances --cluster $ECS_CLUSTER_NAME --query 'containerInstanceArns' --region $ECS_REGION --output text)
+    - if [ -z "$list_containers" ]; then echo "Not found containers"; exit 1; fi
+    - echo "list_containers:"
+    - echo $list_containers
+    - list_ec2_ids=$(aws ecs describe-container-instances --cluster $ECS_CLUSTER_NAME --container-instances $list_containers --region $ECS_REGION --query "containerInstances[?contains(capacityProviderName,'-wordpress')].ec2InstanceId" --output text)
+    - if [ -z "$list_ec2_ids" ]; then echo "Not found E2 Instances"; exit 1; fi
+    - echo "list_ec2_ids:"
+    - echo $list_ec2_ids
+    - aws ssm send-command --document-name "AWS-RunShellScript" --instance-ids $list_ec2_ids --parameters 'commands=["bash /home/ec2-user/reload_backend.sh"]' --region $ECS_REGION --output text > /dev/null 2>&1 || NO_CONTAINER=1
+    - echo "END"
+
+build-develop:
+  stage: build
+  #when: manual
+  image: docker:latest
+  services:
+    - docker:dind
+  <<: *env_develop
+  <<: *var_develop
+  <<: *build_images
+  only:
+    - develop
+
+deploy-develop:
+  stage: deploy
+  #when: manual
+  image: registry.gitlab.com/gitlab-org/cloud-deploy/aws-base:latest
+  <<: *env_develop
+  <<: *var_develop
+  <<: *deploy_ecs
+  only:
+    - develop
+
+build-staging:
+  stage: build
+  when: manual
+  image: docker:latest
+  services:
+    - docker:dind
+  <<: *env_staging
+  <<: *var_staging
+  <<: *build_images
+  only:
+    - staging
+
+deploy-staging:
+  stage: deploy
+  when: manual
+  image: registry.gitlab.com/gitlab-org/cloud-deploy/aws-base:latest
+  <<: *env_staging
+  <<: *var_staging
+  <<: *deploy_ecs
+  only:
+    - staging
